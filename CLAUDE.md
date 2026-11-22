@@ -87,7 +87,7 @@ Data flows: `playlists.json` → (importer hits backend) → `catalog-input.json
 - `PORT` — backend port (default 3001).
 - `VITE_API_URL` — frontend → backend base URL (default `http://localhost:3001`; the Vercel deploy points this at the Render backend).
 
-Note: `.env` and `knownTracks.json` are tracked in git. The `.gitignore` lists `.env.env` (likely a typo) rather than `.env`, so `.env` is **not** ignored. Be aware before committing changes that touch these files.
+Note: `.env` is gitignored and untracked since 2026-11-22 (it had been committed from the initial commit in a **public** repo, so every key present back then is in the history — those keys were rotated). Never commit secrets; production values live in the Render dashboard (Environment tab). `knownTracks.json` is still tracked in git.
 
 ## Conventions
 
