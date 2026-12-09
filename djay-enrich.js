@@ -37,7 +37,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Mirrors catalog-builder.js — every Songstats call is paid (~0.01 €),
 // so every call gets a journal entry. `node songstats-usage-report.js`
 // reads this file to show monthly + lifetime totals.
-function logSongstatsRequest(track) {
+function logSongstatsRequest(track, caller = "djay-enrich") {
   let logs = [];
   if (fs.existsSync(SONGSTATS_USAGE_LOG_FILE)) {
     const content = fs.readFileSync(SONGSTATS_USAGE_LOG_FILE, "utf8").trim();
@@ -51,9 +51,37 @@ function logSongstatsRequest(track) {
     artist: track.artist,
     spotifyId: track.spotifyId || null,
     isrc: track.isrc || null,
-    caller: "djay-enrich",
+    caller,
   });
   fs.writeFileSync(SONGSTATS_USAGE_LOG_FILE, JSON.stringify(logs, null, 2));
+}
+
+// Dernier code HTTP observé par source à clé. Une clé refusée (401/403)
+// faisait échouer la cascade sans aucune trace : l'app répondait seulement
+// « Impossible d'enrichir ce titre ». C'est maintenant journalisé, repris
+// dans le message d'échec de /api/add-track et visible dans /api/sources-status.
+const SOURCE_LABELS = { getsongbpm: "GetSongBPM", songstats: "Songstats" };
+const sourceHealth = {
+  getsongbpm: { configured: Boolean(GETSONGBPM_API_KEY), lastStatus: null, lastAt: null },
+  songstats: { configured: Boolean(SONGSTATS_API_KEY), lastStatus: null, lastAt: null },
+};
+
+const isKeyRejected = (httpStatus) => httpStatus === 401 || httpStatus === 403;
+
+function noteSource(name, httpStatus) {
+  const h = sourceHealth[name];
+  if (isKeyRejected(httpStatus) && !isKeyRejected(h.lastStatus)) {
+    console.error(`[${name}] clé d'API refusée (HTTP ${httpStatus}) : vérifier la variable d'environnement du serveur`);
+  }
+  h.lastStatus = httpStatus;
+  h.lastAt = new Date().toISOString();
+}
+
+/** Noms lisibles des sources dont la clé a été refusée depuis `sinceMs` (pour les messages d'erreur). */
+export function rejectedSources(sinceMs = 0) {
+  return Object.keys(sourceHealth)
+    .filter((name) => isKeyRejected(sourceHealth[name].lastStatus) && Date.parse(sourceHealth[name].lastAt) >= sinceMs)
+    .map((name) => SOURCE_LABELS[name]);
 }
 
 let _spToken = null;
@@ -197,6 +225,7 @@ async function getsongbpmHit(artist, title) {
     `https://api.getsong.co/search/?api_key=${GETSONGBPM_API_KEY}` +
     `&type=both&lookup=${encodeURIComponent(lookup)}&limit=3`;
   const r = await fetch(url);
+  noteSource("getsongbpm", r.status);
   if (!r.ok) return null;
   const data = await r.json();
   return (data.search || [])[0] || null;
@@ -236,6 +265,7 @@ async function songstatsFullLookup(track) {
   const r = await fetch(url, {
     headers: { Accept: "application/json", apikey: SONGSTATS_API_KEY },
   });
+  noteSource("songstats", r.status);
   if (!r.ok) return null;
   const data = await r.json();
   const info = data.track_info || {};
@@ -520,4 +550,94 @@ export async function enrichTrack(track, opts = {}) {
   }
 
   return track;
+}
+
+// ───────── Contrôle actif des sources (GET /api/sources-status) ─────────
+//
+// Vérifie, sans rien écrire au catalogue, que chaque maillon de la cascade
+// de buildNewTrack répond et accepte la clé du serveur. Titre témoin :
+// Daft Punk — One More Time.
+const CHECK = { deezerId: 3135553, isrc: "GBDUW0000053", spotifyId: "2Uy6EhQXAYkXA6MohPgjpV" };
+const CHECK_TIMEOUT_MS = 10_000;
+const FREE_CHECK_TTL_MS = 60_000;
+// Songstats est payant (~0,01 € l'appel) et la route est publique : un bon
+// résultat est gardé 6 h, un échec 5 min seulement, pour pouvoir revérifier
+// vite après un changement de clé.
+const SONGSTATS_OK_TTL_MS = 6 * 3600 * 1000;
+const SONGSTATS_KO_TTL_MS = 5 * 60 * 1000;
+
+let freeCheckCache = null;      // { at, value: { deezer, getsongbpm, reccobeats } }
+let songstatsCheckCache = null; // { at, value }
+let checkInFlight = null;
+
+const failDetail = (httpStatus) => (isKeyRejected(httpStatus) ? "clé d'API refusée" : `HTTP ${httpStatus}`);
+
+async function probe(check) {
+  const checkedAt = new Date().toISOString();
+  try {
+    return { ...(await check()), checkedAt };
+  } catch (e) {
+    return { ok: false, status: null, detail: `injoignable (${e.message})`, checkedAt };
+  }
+}
+
+async function checkDeezer() {
+  const r = await fetch(`https://api.deezer.com/track/${CHECK.deezerId}`, { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) });
+  const j = await r.json().catch(() => null);
+  const ok = r.ok && j?.id === CHECK.deezerId;
+  return { ok, status: r.status, detail: ok ? "répond" : j?.error?.message || `HTTP ${r.status}` };
+}
+
+async function checkGetsongbpm() {
+  if (!GETSONGBPM_API_KEY) return { ok: false, configured: false, status: null, detail: "GETSONGBPM_API_KEY absente" };
+  const url =
+    `https://api.getsong.co/search/?api_key=${GETSONGBPM_API_KEY}` +
+    `&type=both&lookup=${encodeURIComponent("song:one more time artist:daft punk")}&limit=1`;
+  const r = await fetch(url, { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) });
+  noteSource("getsongbpm", r.status);
+  const j = r.ok ? await r.json().catch(() => null) : null;
+  const ok = Array.isArray(j?.search) && j.search.length > 0;
+  return { ok, configured: true, status: r.status, detail: ok ? "clé acceptée" : r.ok ? "réponse vide" : failDetail(r.status) };
+}
+
+async function checkSongstats() {
+  if (!SONGSTATS_API_KEY) return { ok: false, configured: false, status: null, detail: "SONGSTATS_API_KEY absente" };
+  logSongstatsRequest({ title: "One More Time", artist: "Daft Punk", isrc: CHECK.isrc }, "sources-status");
+  const r = await fetch(`https://api.songstats.com/enterprise/v1/tracks/info?isrc=${CHECK.isrc}`, {
+    headers: { Accept: "application/json", apikey: SONGSTATS_API_KEY },
+    signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+  });
+  noteSource("songstats", r.status);
+  return { ok: r.ok, configured: true, status: r.status, detail: r.ok ? "clé acceptée" : failDetail(r.status) };
+}
+
+async function checkReccobeats() {
+  const r = await fetch(`https://api.reccobeats.com/v1/track?ids=${CHECK.spotifyId}`, { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) });
+  const j = r.ok ? await r.json().catch(() => null) : null;
+  const ok = Boolean(j?.content?.[0]?.id);
+  return { ok, status: r.status, detail: ok ? "répond" : `HTTP ${r.status}` };
+}
+
+async function runSourceChecks() {
+  const now = Date.now();
+  if (!freeCheckCache || now - freeCheckCache.at > FREE_CHECK_TTL_MS) {
+    const [deezer, getsongbpm, reccobeats] = await Promise.all([
+      probe(checkDeezer), probe(checkGetsongbpm), probe(checkReccobeats),
+    ]);
+    freeCheckCache = { at: now, value: { deezer, getsongbpm, reccobeats } };
+  }
+  const songstatsTtl = songstatsCheckCache?.value.ok ? SONGSTATS_OK_TTL_MS : SONGSTATS_KO_TTL_MS;
+  // Une clé refusée lors d'un vrai enrichissement périme un « bon » résultat gardé en cache.
+  const staleOk = songstatsCheckCache?.value.ok && isKeyRejected(sourceHealth.songstats.lastStatus);
+  if (!songstatsCheckCache || staleOk || now - songstatsCheckCache.at > songstatsTtl) {
+    songstatsCheckCache = { at: now, value: await probe(checkSongstats) };
+  }
+  const { deezer, getsongbpm, reccobeats } = freeCheckCache.value;
+  return { deezer, getsongbpm, songstats: songstatsCheckCache.value, reccobeats };
+}
+
+/** État { ok, status, detail, checkedAt } de Deezer, getsongbpm, Songstats et ReccoBeats. */
+export function checkSources() {
+  checkInFlight ??= runSourceChecks().finally(() => { checkInFlight = null; });
+  return checkInFlight;
 }

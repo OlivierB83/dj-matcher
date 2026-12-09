@@ -11,7 +11,7 @@ import {
   unparenthesizeVersionMeta,
 } from "./track-identity.js";
 import { scoreTrack, computeCompat, toCamelot } from "./scoring.js";
-import { buildNewTrack, parseKeyInput } from "./djay-enrich.js";
+import { buildNewTrack, parseKeyInput, rejectedSources, checkSources } from "./djay-enrich.js";
 import { searchTracks, DeezerLimited } from "./deezer.js";
 import * as catalog from "./catalog-store.js";
 
@@ -23,6 +23,9 @@ app.use(compression()); // /api/known-tracks passe de 4 Mo à ~600 Ko
 app.use(express.json());
 
 const TOKEN_FILE = "./.spotify-token.json";
+
+// /api/add-track : clé canonique → { cascade, startedAt } de l'enrichissement en cours.
+const addInFlight = new Map();
 
 let spotifyUserToken = null;
 let spotifyUserTokenExpires = 0;
@@ -276,6 +279,20 @@ app.get("/api/catalog-status", async (req, res) => {
   res.json(catalog.getStatus());
 });
 
+/**
+ * GET /api/sources-status
+ * Contrôle actif, en lecture seule, de tout ce dont dépend « Ajouter au
+ * catalogue » : Deezer, getsongbpm, Songstats, ReccoBeats (cascade de
+ * djay-enrich.js) et le jeton GitHub qui persiste les ajouts. `ok: false`
+ * dès qu'un maillon manque ; `detail` dit lequel et pourquoi (clé refusée,
+ * jeton expiré…). Rien n'est écrit au catalogue.
+ */
+app.get("/api/sources-status", async (req, res) => {
+  const [sources, github] = await Promise.all([checkSources(), catalog.checkGitHub()]);
+  const all = { ...sources, github };
+  res.json({ ok: Object.values(all).every((s) => s.ok), ...all });
+});
+
 app.get("/api/enrich", async (req, res) => {
   const rawArtist = req.query.artist || "";
   const rawTitle = req.query.title || "";
@@ -513,31 +530,48 @@ app.post("/api/add-track", async (req, res) => {
     if (manualKey) manual.key = manualKey;
   }
 
+  // L'app iOS relance l'ajout automatique (3 essais) : si un essai arrive
+  // pendant que le précédent enrichit encore le même titre, il attend son
+  // résultat au lieu de relancer la cascade (appel Songstats payant) et
+  // d'ajouter le titre une deuxième fois.
+  // Une saisie manuelle porte ses propres valeurs : elle ne se greffe pas
+  // sur un essai automatique en cours.
+  const running = hasManual ? null : addInFlight.get(seedCanon);
+  const job = running || { cascade: buildNewTrack(rawArtist, rawTitle, manual), startedAt: Date.now() };
+  if (!running && !hasManual) addInFlight.set(seedCanon, job);
+
   let entry;
   try {
-    entry = await buildNewTrack(rawArtist, rawTitle, manual);
+    entry = await job.cascade;
   } catch (e) {
     return res.status(500).json({
       found: false,
       message: `Erreur d'enrichissement : ${e.message}`,
     });
+  } finally {
+    if (addInFlight.get(seedCanon) === job) addInFlight.delete(seedCanon);
   }
 
   if (!entry) {
+    const rejected = rejectedSources(job.startedAt);
     return res.status(422).json({
       found: false,
-      message: `Impossible d'enrichir ce titre (Deezer ne l'a pas trouvé ou aucune source n'a remonté BPM + clé).`,
+      message: rejected.length
+        ? `Impossible d'enrichir ce titre : ${rejected.join(" et ")} refuse la clé d'API du serveur, le BPM et la clé sont indisponibles pour l'instant.`
+        : `Impossible d'enrichir ce titre (Deezer ne l'a pas trouvé ou aucune source n'a remonté BPM + clé).`,
     });
   }
 
-  catalog.append(entry); // mémoire + fichier local + commit GitHub différé
+  // Le catalogue a pu changer pendant l'enrichissement : un essai parallèle
+  // a peut-être déjà ajouté ce titre.
+  const added = readKnownTracks().find((t) => canonicalKey(t.artist, t.title) === seedCanon);
+  if (!added) catalog.append(entry); // mémoire + fichier local + commit GitHub différé
 
-  const sugg = scoreAndPickSuggestions(tracks, entry, 30);
   res.status(200).json({
     found: true,
-    alreadyExisted: false,
-    current: publicEntry(entry),
-    suggestions: sugg,
+    alreadyExisted: Boolean(added),
+    current: publicEntry(added || entry),
+    suggestions: scoreAndPickSuggestions(readKnownTracks(), added || entry, 30),
   });
 });
 

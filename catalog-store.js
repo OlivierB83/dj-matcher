@@ -125,6 +125,32 @@ export function getStatus() {
   return { ...status, pendingCount: pending.length };
 }
 
+/**
+ * Contrôle en lecture seule du jeton GitHub (pour /api/sources-status) :
+ * un jeton expiré ne se voyait qu'au premier ajout perdu. GitHub renvoie
+ * la date d'expiration des jetons à durée limitée dans un en-tête.
+ */
+export async function checkGitHub() {
+  const checkedAt = new Date().toISOString();
+  if (!TOKEN) {
+    return { ok: false, configured: false, status: null, detail: "GITHUB_TOKEN absent : ajouts non persistés sur GitHub", checkedAt };
+  }
+  try {
+    const r = await fetch(`https://api.github.com/repos/${REPO}`, { headers: ghHeaders(), signal: AbortSignal.timeout(15_000) });
+    return {
+      ok: r.ok,
+      configured: true,
+      status: r.status,
+      detail: r.ok ? "jeton accepté" : r.status === 401 ? "jeton refusé (expiré ou révoqué)" : `HTTP ${r.status}`,
+      tokenExpiresAt: r.headers.get("github-authentication-token-expiration"),
+      lastPushResult: status.lastPushResult,
+      checkedAt,
+    };
+  } catch (e) {
+    return { ok: false, configured: true, status: null, detail: `injoignable (${e.message})`, checkedAt };
+  }
+}
+
 /** Ajoute une entrée, écrit le fichier local, programme le commit GitHub. */
 export function append(entry) {
   tracks.push(entry);
