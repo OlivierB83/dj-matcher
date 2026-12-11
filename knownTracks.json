@@ -130704,5 +130704,31 @@
       "Singer Songwriter"
     ],
     "genresSource": "songstats"
+  },
+  {
+    "artist": "Ellie Goulding",
+    "title": "My Blood",
+    "deezerId": 78281877,
+    "isrc": "GBUM71205271",
+    "album": "Halcyon Days",
+    "year": "2014",
+    "image": "https://cdn-images.dzcdn.net/images/cover/1f299d53833bb0d80d2446ca180bab99/1000x1000-000000-80-0-0.jpg",
+    "imageSource": "deezer",
+    "deezerRank": 683676,
+    "popularity": 68,
+    "popularitySource": "deezer",
+    "source": "ios_added",
+    "bpm": 87,
+    "bpmSource": "getsongbpm",
+    "key": "8A",
+    "keySource": "getsongbpm",
+    "genres": [
+      "Pop",
+      "Dance",
+      "Electronic",
+      "Rock",
+      "Soundtrack"
+    ],
+    "genresSource": "songstats"
   }
 ]
