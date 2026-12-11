@@ -10,6 +10,8 @@ DJ Matcher — a tool that suggests harmonically and rhythmically compatible tra
 
 **No Spotify data stored either** (cleanup of 2026-12-11, ahead of the Spotify Developer Terms effective 2027-01-07 — see "Spotify rules" below): the catalog and every tracked file are free of Spotify IDs and Spotify CDN covers. The pivot identifier is the **ISRC** (from Deezer); every enrichment source is queried by ISRC or by artist + title.
 
+**Direct Spotify link, resolved on the fly** (asked by the user on 2026-12-11, who prefers opening the exact track over a Spotify search): `spotify-links.js` looks up the Spotify track id by ISRC on ReccoBeats when the backend answers `/api/suggestions`, `/api/add-track` and `/api/track-correct`, and puts `spotifyId` on the *response copies* only (current track + suggestions). The iOS app already opens `open.spotify.com/track/{id}` when the field is present and falls back to a Spotify search otherwise. No Spotify API call, nothing written to the catalog or to disk: a 1 h in-memory cache only. Best-effort: 5 ISRCs per call in parallel, at most 1.2 s added to a response (late answers still fill the cache), 2 min pause after 3 failed calls. ReccoBeats returns many Spotify versions per ISRC; the one available in France with the highest popularity is kept. Never attach these ids to catalog entries (they would be committed to GitHub). `SPOTIFY_LINKS=off` on Render disables it; `/api/sources-status` shows its state under `spotifyLinks`.
+
 Two halves:
 - **App** — Vite + React 19 frontend (`src/App.jsx`) + Express backend (`server.js`). Runs interactively for DJs.
 - **Catalog pipeline** — Node scripts that import Spotify playlists and enrich tracks with audio features from external APIs into `knownTracks.json`.
@@ -89,6 +91,7 @@ Data flows: `playlists.json` → (importer hits backend) → `catalog-input.json
 - `GETSONGBPM_API_KEY`, `SONGSTATS_API_KEY` — used by the enrichment pipeline (`catalog-builder.js`).
 - `GITHUB_TOKEN` — fine-grained personal access token scoped to this repo with *Contents: read and write*; lets the Render backend commit app-side catalog additions to `main` (`catalog-store.js`). Optional `GITHUB_REPO` / `GITHUB_BRANCH` override the defaults.
 - `EDITOR_CODE` — shared secret typed once in the iOS settings by trusted DJs; required by `/api/track-correct`. Unset = corrections disabled.
+- `SPOTIFY_LINKS` — set to `off` to disable the on-the-fly direct Spotify link (`spotify-links.js`). Unset = enabled.
 - `PORT` — backend port (default 3001).
 - `VITE_API_URL` — frontend → backend base URL (default `http://localhost:3001`; the Vercel deploy points this at the Render backend).
 
@@ -98,7 +101,7 @@ Note: `.env` is gitignored and untracked since 2026-11-22 (it had been committed
 
 The app is on Spotify's **Personal tier** (owner + 5 users, own playlists only). What this imposes on the code and on working sessions:
 
-- **No Spotify Content stored or published**: no `spotifyId`, no `i.scdn.co` URL, no Spotify popularity/genres in `knownTracks.json` or any tracked file. A playlist import only tells the pipeline *which titles to look up*; the data written comes from Deezer, iTunes, getsongbpm, Songstats, ReccoBeats or djay.
+- **No Spotify Content stored or published**: no `spotifyId`, no `i.scdn.co` URL, no Spotify popularity/genres in `knownTracks.json` or any tracked file. The `spotifyId` the API responses carry comes from ReccoBeats at request time (`spotify-links.js`) and lives in memory only — the user was told this is a reading of the terms, not legal advice. A playlist import only tells the pipeline *which titles to look up*; the data written comes from Deezer, iTunes, getsongbpm, Songstats, ReccoBeats or djay.
 - **No Spotify Content sent to third parties**: never query ReccoBeats, Songstats or anyone else with a Spotify ID — use the ISRC.
 - **No Spotify Content into AI tools** (Terms IV.4): from 2027-01-07, don't read Spotify API responses or a freshly imported `catalog-input.json` in an assistant session. Working on the code that calls Spotify is fine.
 - The client secret must never be in the repo (`.env` is gitignored). The app is suspended after 90 days without API activity.

@@ -14,6 +14,7 @@ import { scoreTrack, computeCompat, toCamelot } from "./scoring.js";
 import { buildNewTrack, parseKeyInput, rejectedSources, checkSources } from "./djay-enrich.js";
 import { searchTracks, DeezerLimited } from "./deezer.js";
 import * as catalog from "./catalog-store.js";
+import { attachSpotifyIds, spotifyLinksStatus } from "./spotify-links.js";
 
 dotenv.config();
 
@@ -290,7 +291,7 @@ app.get("/api/catalog-status", async (req, res) => {
 app.get("/api/sources-status", async (req, res) => {
   const [sources, github] = await Promise.all([checkSources(), catalog.checkGitHub()]);
   const all = { ...sources, github };
-  res.json({ ok: Object.values(all).every((s) => s.ok), ...all });
+  res.json({ ok: Object.values(all).every((s) => s.ok), ...all, spotifyLinks: spotifyLinksStatus() });
 });
 
 app.get("/api/enrich", async (req, res) => {
@@ -364,7 +365,7 @@ app.get("/api/enrich", async (req, res) => {
  * meaningfully. The seed itself is also excluded from its own
  * suggestion list.
  */
-app.get("/api/suggestions", (req, res) => {
+app.get("/api/suggestions", async (req, res) => {
   const rawArtist = req.query.artist || "";
   const rawTitle = req.query.title || "";
 
@@ -450,11 +451,11 @@ app.get("/api/suggestions", (req, res) => {
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
-  res.json({
+  res.json(await withSpotifyLinks({
     found: true,
     current: publicEntry(current),
     suggestions: scored,
-  });
+  }));
 });
 
 /**
@@ -506,12 +507,12 @@ app.post("/api/add-track", async (req, res) => {
       });
     }
     const sugg = scoreAndPickSuggestions(tracks, existing, 30);
-    return res.status(200).json({
+    return res.status(200).json(await withSpotifyLinks({
       found: true,
       alreadyExisted: true,
       current: publicEntry(existing),
       suggestions: sugg,
-    });
+    }));
   }
 
   // Saisie manuelle optionnelle (bannière iOS quand aucune source ne
@@ -567,12 +568,12 @@ app.post("/api/add-track", async (req, res) => {
   const added = readKnownTracks().find((t) => canonicalKey(t.artist, t.title) === seedCanon);
   if (!added) catalog.append(entry); // mémoire + fichier local + commit GitHub différé
 
-  res.status(200).json({
+  res.status(200).json(await withSpotifyLinks({
     found: true,
     alreadyExisted: Boolean(added),
     current: publicEntry(added || entry),
     suggestions: scoreAndPickSuggestions(readKnownTracks(), added || entry, 30),
-  });
+  }));
 });
 
 /**
@@ -591,7 +592,7 @@ app.post("/api/add-track", async (req, res) => {
  * Code absent ou faux : 403. Un DJ qui saisit n'importe quoi pollue toute
  * la base, d'où le garde-fou.
  */
-app.post("/api/track-correct", (req, res) => {
+app.post("/api/track-correct", async (req, res) => {
   const expected = process.env.EDITOR_CODE || "";
   if (!expected) return res.status(503).json({ found: false, message: "Corrections désactivées sur ce serveur (EDITOR_CODE absent)." });
   const given = String(req.get("X-Editor-Code") || req.body?.editorCode || "");
@@ -622,11 +623,11 @@ app.post("/api/track-correct", (req, res) => {
 
   const updated = catalog.patch(index, fields);
   console.log(`[track-correct] "${t.artist} — ${t.title}" ${t.bpm}/${t.key} → ${updated.bpm}/${updated.key}`);
-  res.json({
+  res.json(await withSpotifyLinks({
     found: true,
     current: publicEntry(updated),
     suggestions: scoreAndPickSuggestions(readKnownTracks(), updated, 30),
-  });
+  }));
 });
 
 // Strip internal bookkeeping fields (e.g. `_idx` that leaked into ~100
@@ -641,6 +642,17 @@ function publicEntry(entry) {
     if (camelot) rest.camelot = camelot;
   }
   return rest;
+}
+
+/**
+ * Lien Spotify direct pour l'app iOS : pose `spotifyId` sur le titre courant
+ * et les suggestions d'une réponse, résolu à la volée par ISRC
+ * (spotify-links.js). Ne travaille que sur les copies de publicEntry :
+ * l'identifiant n'entre jamais dans le catalogue.
+ */
+async function withSpotifyLinks(body) {
+  await attachSpotifyIds([body.current, ...(body.suggestions || [])]);
+  return body;
 }
 
 // Helper extracted so /api/add-track can scaffold its response the same
