@@ -6,8 +6,8 @@
  * (where BPM + key are djay-confirmed and treated as ground truth),
  * this fills in the remaining catalog metadata:
  *
- *   spotifyId, album, year, image   ← Spotify /v1/search?type=track
- *   popularity, danceability        ← ReccoBeats /v1/track + /v1/audio-features
+ *   deezerId, isrc, album, year, image, popularity  ← Deezer (deezer.js)
+ *   danceability                    ← ReccoBeats, queried by ISRC
  *   genres (with genresSource)      ← getsongbpm primary, songstats fallback
  *
  * BPM and key are never touched. Everything is best-effort: if a source
@@ -16,16 +16,18 @@
  *
  * Exposes async enrichTrack(track, opts) which MUTATES the passed object
  * and also returns it.
+ *
+ * Aucune donnée Spotify : ni appel à l'API Spotify, ni identifiant Spotify
+ * stocké ou transmis (conditions développeur Spotify du 7 janvier 2027,
+ * qui interdisent de conserver des contenus Spotify et de les transférer
+ * à des tiers). L'identifiant pivot est l'ISRC fourni par Deezer.
  */
 
 import "dotenv/config";
 import fs from "fs";
 import { normalize, primaryArtist } from "./track-identity.js";
 import { toCamelot } from "./scoring.js";
-
-const CID = process.env.SPOTIFY_CLIENT_ID;
-const CSECRET = process.env.SPOTIFY_CLIENT_SECRET;
-import { findTrack as findDeezerTrack } from "./deezer.js";
+import { findTrack as findDeezerTrack, DeezerLimited } from "./deezer.js";
 
 const GETSONGBPM_API_KEY = process.env.GETSONGBPM_API_KEY;
 const SONGSTATS_API_KEY = process.env.SONGSTATS_API_KEY;
@@ -37,7 +39,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Mirrors catalog-builder.js — every Songstats call is paid (~0.01 €),
 // so every call gets a journal entry. `node songstats-usage-report.js`
 // reads this file to show monthly + lifetime totals.
+let songstatsCalls = 0;
+
+/** Nombre d'appels Songstats (payants) faits par ce processus. */
+export function songstatsCallCount() {
+  return songstatsCalls;
+}
+
 function logSongstatsRequest(track, caller = "djay-enrich") {
+  songstatsCalls++;
   let logs = [];
   if (fs.existsSync(SONGSTATS_USAGE_LOG_FILE)) {
     const content = fs.readFileSync(SONGSTATS_USAGE_LOG_FILE, "utf8").trim();
@@ -49,7 +59,6 @@ function logSongstatsRequest(track, caller = "djay-enrich") {
     month: now.toISOString().slice(0, 7),
     title: track.title,
     artist: track.artist,
-    spotifyId: track.spotifyId || null,
     isrc: track.isrc || null,
     caller,
   });
@@ -84,28 +93,7 @@ export function rejectedSources(sinceMs = 0) {
     .map((name) => SOURCE_LABELS[name]);
 }
 
-let _spToken = null;
-let _spTokenExp = 0;
-
-async function getSpotifyToken() {
-  if (_spToken && Date.now() < _spTokenExp - 60_000) return _spToken;
-  if (!CID || !CSECRET) return null;
-  const r = await fetch("https://accounts.spotify.com/api/token", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      Authorization: "Basic " + Buffer.from(`${CID}:${CSECRET}`).toString("base64"),
-    },
-    body: "grant_type=client_credentials",
-  });
-  if (!r.ok) return null;
-  const data = await r.json();
-  _spToken = data.access_token;
-  _spTokenExp = Date.now() + data.expires_in * 1000;
-  return _spToken;
-}
-
-// Strip djay's truncation ellipsis and parentheticals so the Spotify
+// Strip djay's truncation ellipsis and parentheticals so the getsongbpm
 // query matches more cases.
 function cleanForQuery(s) {
   return String(s || "")
@@ -142,65 +130,18 @@ export function buildArtistGenresCache(catalog) {
   return cache;
 }
 
-async function spotifySearchTrack(token, artist, title) {
-  const cleanArtist = cleanForQuery(artist);
-  const cleanTitle = cleanForQuery(title);
-  const primary = primaryArtist(cleanArtist);
-  // Five-shot cascade : Spotify's strict track:/artist: syntax often misses
-  // on obscure indie tracks even when they exist. Free-text queries find
-  // a lot more, and we then pick the item whose artist matches our input
-  // primary artist (normalised). Title alone is the last resort.
-  const queries = [
-    `track:"${cleanTitle}" artist:"${cleanArtist}"`,
-    primary && primary !== cleanArtist ? `track:"${cleanTitle}" artist:"${primary}"` : null,
-    `${cleanTitle} ${cleanArtist}`,
-    primary && primary !== cleanArtist ? `${cleanTitle} ${primary}` : null,
-    cleanTitle,
-  ].filter(Boolean);
-
-  const targetPrimary = normalize(primary);
-  const targetArtist = normalize(cleanArtist);
-
-  for (const q of queries) {
-    const r = await fetch(
-      `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=10`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (!r.ok) continue;
-    const data = await r.json();
-    const items = data.tracks?.items || [];
-    if (!items.length) continue;
-    // Look for an item whose first artist matches our input primary
-    // artist. Falls back to top hit so loose searches still pick *something*.
-    const best = items.find((it) => {
-      const a = normalize(it.artists?.[0]?.name || "");
-      return a === targetArtist || a === targetPrimary || a.startsWith(targetPrimary) || targetPrimary.startsWith(a);
-    });
-    if (best) return best;
-  }
-  // No item matched our artist on any query — return the top hit of the
-  // tightest still-available query as a last shot. Worst case we add a
-  // mislabeled track ; user can delete + retry.
-  for (const q of queries) {
-    const r = await fetch(
-      `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=1`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (!r.ok) continue;
-    const data = await r.json();
-    const hit = data.tracks?.items?.[0];
-    if (hit) return hit;
-  }
-  return null;
-}
-
-async function reccobeatsLookup(spotifyId) {
-  const r = await fetch(`https://api.reccobeats.com/v1/track?ids=${spotifyId}`);
+/**
+ * Fiche ReccoBeats d'un morceau. `id` est un ISRC : /v1/track?ids= les
+ * accepte directement (vérifié le 2026-12-11), ce qui évite tout passage
+ * par un identifiant Spotify.
+ */
+async function reccobeatsLookup(id) {
+  const r = await fetch(`https://api.reccobeats.com/v1/track?ids=${encodeURIComponent(id)}`);
   if (!r.ok) return null;
   const data = await r.json();
   const t = data.content?.[0];
   if (!t) return null;
-  return { rbId: t.id, popularity: t.popularity ?? null };
+  return { rbId: t.id };
 }
 
 async function reccobeatsAudioFeatures(rbId) {
@@ -237,31 +178,19 @@ function normalizeBpmKeep(value) {
   return Math.round(v);
 }
 
-// (Spotify artist search USED to live here as a free fallback before
-// Songstats, but as of 2024-2025 the /v1/search?type=artist endpoint
-// returns empty `genres` arrays for the same client-credentials reason
-// /v1/artists/{id} returns 403 — Spotify has been progressively
-// stripping genre data from our access tier. So it's no longer worth
-// the round-trip. We jump straight from getsongbpm to Songstats.)
-
 async function songstatsGenres(track) {
   const info = await songstatsFullLookup(track);
   return info?.genres?.length ? info.genres : null;
 }
 
-/** Returns { genres, bpm, key (traditional, e.g. "Cm" / "F#") } from
- *  Songstats. buildNewTrack uses this as last-chance fallback for BPM/key
- *  when ReccoBeats and getsongbpm have both whiffed. PAID, so we only
- *  reach this path when we really need to. */
+/** Returns { genres, bpm, keyTraditional (e.g. "Cm" / "F#"), danceability }
+ *  from Songstats, queried by ISRC. PAID, so we only reach this path when
+ *  we really need to. */
 async function songstatsFullLookup(track) {
-  if (!SONGSTATS_API_KEY || (!track.isrc && !track.spotifyId)) return null;
+  if (!SONGSTATS_API_KEY || !track.isrc) return null;
   // Log BEFORE the call so even network failures count.
   logSongstatsRequest(track);
-  // ISRC d'abord (fourni par Deezer), spotify_track_id pour les anciennes entrées.
-  const param = track.isrc
-    ? `isrc=${encodeURIComponent(track.isrc)}`
-    : `spotify_track_id=${encodeURIComponent(track.spotifyId)}`;
-  const url = `https://api.songstats.com/enterprise/v1/tracks/info?${param}`;
+  const url = `https://api.songstats.com/enterprise/v1/tracks/info?isrc=${encodeURIComponent(track.isrc)}`;
   const r = await fetch(url, {
     headers: { Accept: "application/json", apikey: SONGSTATS_API_KEY },
   });
@@ -276,10 +205,16 @@ async function songstatsFullLookup(track) {
     genres: info.genres || [],
     bpm: normalizeBpmKeep(analysis.tempo),
     keyTraditional: analysis.key || null,
-    // Identifiants Spotify connus de Songstats : permettent d'interroger
-    // ReccoBeats (audio-features) sans aucun appel à l'API Spotify.
-    spotifyIds: (info.links || []).filter((l) => l.source === "spotify" && l.external_id).map((l) => l.external_id),
+    danceability: toUnitInterval(analysis.danceability),
   };
+}
+
+/** Dansabilité ramenée à 0–1 (getsongbpm la donne sur 100), ou null. */
+function toUnitInterval(value) {
+  if (value == null || value === "") return null;
+  const v = Number(value);
+  if (!Number.isFinite(v) || v < 0) return null;
+  return v > 1 ? Math.min(1, v / 100) : v;
 }
 
 // ReccoBeats key codes: pitch class 0-11 (C=0, …, B=11) + mode (0=minor,
@@ -304,9 +239,9 @@ function reccobeatsKeyToCamelot(key, mode) {
   return RECCOBEATS_KEY_TO_CAMELOT[`${key}_${mode}`] || null;
 }
 
-/** Tempo / clé / dansabilité ReccoBeats pour un identifiant Spotify (gratuit, sans API Spotify). */
-async function reccobeatsFeaturesForSpotifyId(spotifyId) {
-  const lookup = await reccobeatsLookup(spotifyId);
+/** Tempo / clé / dansabilité ReccoBeats pour un ISRC (gratuit). */
+async function reccobeatsFeatures(isrc) {
+  const lookup = await reccobeatsLookup(isrc);
   if (!lookup?.rbId) return null;
   const feat = await reccobeatsAudioFeatures(lookup.rbId);
   if (!feat) return null;
@@ -314,8 +249,27 @@ async function reccobeatsFeaturesForSpotifyId(spotifyId) {
     bpm: feat.tempo ? Math.round(feat.tempo) : null,
     key: reccobeatsKeyToCamelot(feat.key, feat.mode),
     danceability: feat.danceability ?? null,
-    popularity: lookup.popularity ?? null,
   };
+}
+
+/** Rang Deezer (0…1 000 000) → popularité 0…100, comme refresh-popularity-deezer.js. */
+function rankToPopularity(rank) {
+  return Math.max(0, Math.min(100, Math.round(rank / 10000)));
+}
+
+/**
+ * Recherche Deezer tolérante au limiteur partagé de deezer.js : en
+ * traitement par lot (`patient`), on attend la fenêtre suivante au lieu
+ * de compter le titre comme introuvable.
+ */
+async function findOnDeezer(artist, title, { isrc, patient = false } = {}) {
+  try {
+    return await findDeezerTrack(artist, title, { isrc });
+  } catch (e) {
+    if (!(e instanceof DeezerLimited) || !patient) return null;
+    await sleep(5500);
+    try { return await findDeezerTrack(artist, title, { isrc }); } catch { return null; }
+  }
 }
 
 /** Valide une clé saisie ("8A", "Am", "F#") → Camelot, ou null. */
@@ -328,31 +282,38 @@ export function parseKeyInput(raw) {
 /**
  * Build a brand-new catalog entry from just (artist, title). Used by
  * /api/add-track when the iOS app surfaces a Shazam match that isn't in
- * the catalogue yet. Zéro Spotify :
+ * the catalogue yet, and by catalog-builder.js for playlist imports.
+ * Zéro Spotify, l'ISRC Deezer sert de pivot :
  *   1. Deezer      → deezerId, isrc, album, year, cover, popularity (rang), BPM éventuel
- *   2. getsongbpm  → BPM + clé (+ genres)
- *   3. Songstats   → BPM + clé + genres (payant), par ISRC ; ses liens Spotify
- *      alimentent 4.
- *   4. ReccoBeats  → tempo + clé + dansabilité via l'identifiant Spotify
- *      fourni par Songstats (aucun appel à l'API Spotify)
+ *   2. getsongbpm  → BPM + clé (+ genres, dansabilité)
+ *   3. Songstats   → BPM + clé + genres + dansabilité (payant), par ISRC
+ *   4. ReccoBeats  → tempo + clé + dansabilité, par ISRC (gratuit)
  * `manual` = { bpm, key } saisis par le DJ dans l'app quand aucune source
  * n'a la réponse : ils priment et évitent les appels payants.
+ *
+ * `opts` (import par lot) :
+ *   isrc               — ISRC connu, essayé en premier chez Deezer
+ *   source             — valeur du champ `source` ("ios_added" par défaut)
+ *   deezerNames        — l'entrée prend l'artiste et le titre de Deezer au
+ *                        lieu des chaînes reçues
+ *   songstatsForGenres — false : pas d'appel payant pour les seuls genres
+ *   patient            — attend le limiteur Deezer au lieu d'échouer
+ *
  * Returns null if Deezer can't find the track (we need its ISRC / metadata)
  * OR if no BPM/key could be resolved (without those the entry is useless
  * for matching).
  */
-export async function buildNewTrack(artist, title, manual = {}) {
+export async function buildNewTrack(artist, title, manual = {}, opts = {}) {
   // 1. Deezer — doit trouver le morceau pour que la suite ait un sens
-  let dz;
-  try { dz = await findDeezerTrack(artist, title); } catch { dz = null; }
+  const dz = await findOnDeezer(artist, title, { isrc: opts.isrc, patient: opts.patient });
   if (!dz) {
     console.log(`[add-track] Deezer miss for "${artist} — ${title}"`);
     return null;
   }
 
   const entry = {
-    artist,
-    title,
+    artist: opts.deezerNames && dz.artist ? dz.artist : artist,
+    title: opts.deezerNames && dz.title ? dz.title : title,
     deezerId: dz.deezerId,
     isrc: dz.isrc || null,
     album: dz.album || null,
@@ -360,18 +321,24 @@ export async function buildNewTrack(artist, title, manual = {}) {
     image: dz.image || null,
     imageSource: dz.image ? "deezer" : undefined,
     deezerRank: dz.rank ?? null,
-    popularity: dz.rank != null ? Math.max(0, Math.min(100, Math.round(dz.rank / 10000))) : null,
+    popularity: dz.rank != null ? rankToPopularity(dz.rank) : null,
     popularitySource: dz.rank != null ? "deezer" : undefined,
-    source: "ios_added",
+    source: opts.source || "ios_added",
   };
 
   // 0. Saisie manuelle du DJ : prime sur tout
   if (manual.bpm) { entry.bpm = manual.bpm; entry.bpmSource = "manual"; }
   if (manual.key) { entry.key = manual.key; entry.keySource = "manual"; }
 
+  const setDanceability = (value, source) => {
+    if (entry.danceability != null || value == null) return;
+    entry.danceability = value;
+    entry.danceabilitySource = source;
+  };
+
   // 2. getsongbpm : BPM + clé (notation traditionnelle → Camelot) + genres
   try {
-    const hit = await getsongbpmHit(artist, title);
+    const hit = await getsongbpmHit(entry.artist, entry.title);
     if (hit) {
       if (!entry.bpm && hit.tempo) {
         const v = normalizeBpmKeep(hit.tempo);
@@ -385,6 +352,7 @@ export async function buildNewTrack(artist, title, manual = {}) {
         entry.genres = hit.artist.genres;
         entry.genresSource = "getsongbpm";
       }
+      setDanceability(toUnitInterval(hit.danceability), "getsongbpm");
     }
   } catch { /* best-effort */ }
 
@@ -396,8 +364,8 @@ export async function buildNewTrack(artist, title, manual = {}) {
 
   // 3. Songstats (payant) : uniquement s'il manque encore BPM ou clé,
   //    ou les genres — et seulement avec un ISRC.
-  let spotifyIds = [];
-  if (entry.isrc && (!entry.bpm || !entry.key || !entry.genres?.length)) {
+  const wantsGenres = opts.songstatsForGenres !== false && !entry.genres?.length;
+  if (entry.isrc && (!entry.bpm || !entry.key || wantsGenres)) {
     try {
       const info = await songstatsFullLookup(entry);
       if (info) {
@@ -410,28 +378,22 @@ export async function buildNewTrack(artist, title, manual = {}) {
           entry.genres = info.genres;
           entry.genresSource = "songstats";
         }
-        spotifyIds = info.spotifyIds || [];
+        setDanceability(info.danceability, "songstats");
       }
     } catch { /* best-effort */ }
   }
 
-  // 4. ReccoBeats via les identifiants Spotify de Songstats : les titres
-  //    trop récents pour getsongbpm et sans analyse Songstats (ex. sorties
-  //    de l'été 2026) ont en général déjà leurs audio-features ici.
-  if (!entry.bpm || !entry.key) {
-    for (const sid of spotifyIds.slice(0, 3)) {
-      try {
-        const f = await reccobeatsFeaturesForSpotifyId(sid);
-        if (!f) continue;
+  // 4. ReccoBeats par ISRC (gratuit) : dernier recours pour le BPM et la
+  //    clé, y compris quand Songstats est indisponible.
+  if (entry.isrc && (!entry.bpm || !entry.key)) {
+    try {
+      const f = await reccobeatsFeatures(entry.isrc);
+      if (f) {
         if (!entry.bpm && f.bpm) { entry.bpm = f.bpm; entry.bpmSource = "reccobeats"; }
         if (!entry.key && f.key) { entry.key = f.key; entry.keySource = "reccobeats"; }
-        if (entry.danceability == null && f.danceability != null) {
-          entry.danceability = f.danceability;
-          entry.danceabilitySource = "reccobeats";
-        }
-        if (entry.bpm && entry.key) break;
-      } catch { /* best-effort */ }
-    }
+        setDanceability(f.danceability, "reccobeats");
+      }
+    } catch { /* best-effort */ }
   }
 
   if (!entry.bpm || !entry.key) {
@@ -445,7 +407,7 @@ export async function buildNewTrack(artist, title, manual = {}) {
   for (const k of Object.keys(entry)) if (entry[k] === undefined) delete entry[k];
 
   console.log(
-    `[add-track] OK "${artist} — ${title}" → ${entry.bpm}/${entry.key} ` +
+    `[add-track] OK "${entry.artist} — ${entry.title}" → ${entry.bpm}/${entry.key} ` +
     `(bpm=${entry.bpmSource}, key=${entry.keySource}, genres=${entry.genresSource ?? "none"})`
   );
   return entry;
@@ -455,35 +417,32 @@ export async function enrichTrack(track, opts = {}) {
   const throttle = opts.throttleMs ?? 200;
   const artistGenresCache = opts.artistGenresCache;
 
-  // 1. Spotify search → spotifyId / album / year / image
-  try {
-    const token = await getSpotifyToken();
-    if (token) {
-      const found = await spotifySearchTrack(token, track.artist, track.title);
-      if (found?.id) {
-        track.spotifyId = found.id;
-        track.album = found.album?.name || null;
-        track.year = found.album?.release_date?.slice(0, 4) || null;
-        track.image = found.album?.images?.[0]?.url || null;
-      }
-      await sleep(throttle);
+  // 1. Deezer → deezerId / isrc / album / year / pochette / popularité
+  const dz = await findOnDeezer(track.artist, track.title, { patient: true });
+  if (dz) {
+    track.deezerId = dz.deezerId;
+    if (dz.isrc) track.isrc = dz.isrc;
+    track.album = dz.album || null;
+    track.year = dz.year || null;
+    if (dz.image) {
+      track.image = dz.image;
+      track.imageSource = "deezer";
     }
-  } catch {
-    // best-effort, ignore
+    if (dz.rank != null) {
+      track.deezerRank = dz.rank;
+      track.popularity = rankToPopularity(dz.rank);
+      track.popularitySource = "deezer";
+    }
   }
+  await sleep(throttle);
 
-  // 2. ReccoBeats → popularity + danceability (needs spotifyId)
-  if (track.spotifyId) {
+  // 2. ReccoBeats par ISRC → danceability
+  if (track.isrc) {
     try {
-      const lookup = await reccobeatsLookup(track.spotifyId);
-      if (lookup) {
-        if (lookup.popularity != null) track.popularity = lookup.popularity;
-        await sleep(throttle);
-        const feat = await reccobeatsAudioFeatures(lookup.rbId);
-        if (feat?.danceability != null) {
-          track.danceability = feat.danceability;
-          track.danceabilitySource = "reccobeats";
-        }
+      const f = await reccobeatsFeatures(track.isrc);
+      if (f?.danceability != null) {
+        track.danceability = f.danceability;
+        track.danceabilitySource = "reccobeats";
       }
       await sleep(throttle);
     } catch {
@@ -522,7 +481,7 @@ export async function enrichTrack(track, opts = {}) {
 
   // 5. Songstats fallback for genres (PAID, ~0.01 € per call). Only
   // reached when the cache and getsongbpm both came back empty.
-  if (!resolvedGenres && track.spotifyId) {
+  if (!resolvedGenres && track.isrc) {
     try {
       const g = await songstatsGenres(track);
       if (g) {
@@ -557,7 +516,7 @@ export async function enrichTrack(track, opts = {}) {
 // Vérifie, sans rien écrire au catalogue, que chaque maillon de la cascade
 // de buildNewTrack répond et accepte la clé du serveur. Titre témoin :
 // Daft Punk — One More Time.
-const CHECK = { deezerId: 3135553, isrc: "GBDUW0000053", spotifyId: "2Uy6EhQXAYkXA6MohPgjpV" };
+const CHECK = { deezerId: 3135553, isrc: "GBDUW0000053" };
 const CHECK_TIMEOUT_MS = 10_000;
 const FREE_CHECK_TTL_MS = 60_000;
 // Songstats est payant (~0,01 € l'appel) et la route est publique : un bon
@@ -612,7 +571,7 @@ async function checkSongstats() {
 }
 
 async function checkReccobeats() {
-  const r = await fetch(`https://api.reccobeats.com/v1/track?ids=${CHECK.spotifyId}`, { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) });
+  const r = await fetch(`https://api.reccobeats.com/v1/track?ids=${CHECK.isrc}`, { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) });
   const j = r.ok ? await r.json().catch(() => null) : null;
   const ok = Boolean(j?.content?.[0]?.id);
   return { ok, status: r.status, detail: ok ? "répond" : `HTTP ${r.status}` };

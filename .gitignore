@@ -38,3 +38,9 @@ knownTracks.bak.*.json
 
 # cache local de résolution Deezer (refresh-popularity-deezer.js --cache-only)
 deezer-cache.json
+
+# Fichiers de travail de l'import de playlists (catalog-pipeline.js) : ils
+# contiennent des titres lus dans une playlist Spotify, à ne pas publier
+# (conditions développeur Spotify du 7 janvier 2027).
+catalog-input.json
+catalog-failures.json

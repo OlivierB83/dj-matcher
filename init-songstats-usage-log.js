@@ -18,7 +18,7 @@ const knownTracks = readJson(KNOWN_FILE, []);
 const existingLogs = readJson(LOG_FILE, []);
 
 const alreadyLogged = new Set(
-  existingLogs.map((x) => x.spotifyId || x.isrc || `${x.artist}-${x.title}`)
+  existingLogs.map((x) => x.isrc || `${x.artist}-${x.title}`)
 );
 
 const now = new Date();
@@ -26,7 +26,7 @@ const now = new Date();
 const initialLogs = knownTracks
   .filter((track) => track.source === "songstats")
   .filter((track) => {
-    const key = track.spotifyId || track.isrc || `${track.artist}-${track.title}`;
+    const key = track.isrc || `${track.artist}-${track.title}`;
     return !alreadyLogged.has(key);
   })
   .map((track) => ({
@@ -34,7 +34,6 @@ const initialLogs = knownTracks
     month: now.toISOString().slice(0, 7),
     title: track.title,
     artist: track.artist,
-    spotifyId: track.spotifyId || null,
     isrc: track.isrc || null,
     source: "songstats",
     origin: "initial_backfill_from_knownTracks"

@@ -463,10 +463,10 @@ app.get("/api/suggestions", (req, res) => {
  * Built for the iOS app: when ShazamKit recognises a track that's not in
  * the catalogue, the user can tap "Ajouter au catalogue" to enrich and
  * persist it on the fly. Cascade is in djay-enrich.js#buildNewTrack:
- *   Spotify search → spotifyId, album, year, image
- *   ReccoBeats     → popularity, danceability, BPM, Camelot key
- *   getsongbpm     → genres
- *   songstats      → genres fallback
+ *   Deezer      → deezerId, ISRC, album, year, cover, popularity
+ *   getsongbpm  → BPM, key, genres
+ *   Songstats   → BPM, key, genres by ISRC (paid)
+ *   ReccoBeats  → BPM, key, danceability by ISRC (free, last resort)
  *
  * Returns the same shape as /api/suggestions so iOS can transition
  * directly to the result screen in a single round-trip.
@@ -699,14 +699,12 @@ app.get("/api/import-playlist/:playlistId", async (req, res) => {
 
       if (!track || track.type !== "track") continue;
 
+      // Seulement de quoi retrouver le titre chez Deezer (catalog-builder.js) :
+      // ni identifiant Spotify ni pochette Spotify ne sont conservés.
       importedTracks.push({
         title: track.name,
         artist: track.artists?.[0]?.name,
-        album: track.album?.name,
-        year: track.album?.release_date?.slice(0, 4),
-        spotifyId: track.id,
         isrc: track.external_ids?.isrc,
-        image: track.album?.images?.[2]?.url || track.album?.images?.[0]?.url,
       });
     }
 

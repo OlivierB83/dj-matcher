@@ -106,8 +106,19 @@ export async function getTrack(id) {
  * titre, artiste strictement identique en priorité, puis rang maximum
  * (même logique que refresh-popularity-deezer.js). Renvoie la fiche
  * complète (/track/{id}) pour avoir isrc, bpm, année et contributeurs.
+ *
+ * `isrc` (facultatif) : essayé en premier via /track/isrc:{isrc}, et retenu
+ * seulement si l'artiste et le titre correspondent — un ISRC peut désigner
+ * une autre version que celle attendue.
  */
-export async function findTrack(artist, title) {
+export async function findTrack(artist, title, { isrc } = {}) {
+  if (isrc) {
+    const d = await call(`/track/isrc:${encodeURIComponent(isrc)}`);
+    if (d?.id && d.readable !== false &&
+        artistMatches(artist, d.artist?.name || "") && titleMatches(title, d.title || "")) {
+      return normalizeTrack(d);
+    }
+  }
   const core = coreTitle(stripTrunc(unparenthesizeVersionMeta(title)));
   const j = await call(`/search?q=${encodeURIComponent(`${primaryArtist(artist)} ${core}`)}&limit=5`);
   const candidates = (j?.data || []).filter(

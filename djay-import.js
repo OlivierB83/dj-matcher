@@ -14,7 +14,7 @@
  *     title prefix-match to handle djay's "…" truncation).
  *   - Match found  → overwrite `bpm`, `key`; set `bpmSource` and `keySource`
  *                    to "djay_pro"; ALL other fields (year, danceability,
- *                    popularity, genres, spotifyId, …) are preserved.
+ *                    popularity, genres, deezerId, …) are preserved.
  *   - No match     → add as new entry {artist, title, bpm, key,
  *                    source: "djay_pro", bpmSource, keySource}.
  *   - Multiple captures referencing the same track → the last one wins.

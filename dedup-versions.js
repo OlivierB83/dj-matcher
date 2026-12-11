@@ -8,7 +8,7 @@
  *   "Helmut Fritz — Ça m'énerve - Radio Edit"
  *
  * → keep one entry, drop the others. We pick the survivor by metadata
- * completeness (spotifyId, image, genres, danceability, popularity) and
+ * completeness (deezerId, image, genres, danceability, popularity) and
  * fall back to popularity then shorter title.
  *
  * NAMED remixes ("Prayer In C - Robin Schulz Remix", "Some Track - DJ X
@@ -50,7 +50,7 @@ function sourceRank(entry) {
  *   BPM, key, bpmSource, keySource, source ← the highest-rank entry
  *   title                                  ← shortest (= most canonical)
  *   artist                                 ← authority's artist
- *   everything else (spotifyId, album, year, image, genres,
+ *   everything else (deezerId, deezerRank, album, year, image, genres,
  *   genresSource, danceability, danceabilitySource, popularity, isrc)
  *                                          ← first non-empty across the
  *                                            group (authority first,
@@ -74,7 +74,8 @@ function mergeGroup(entries) {
   };
 
   const FILLABLE = [
-    "spotifyId",
+    "deezerId",
+    "deezerRank",
     "album",
     "year",
     "image",

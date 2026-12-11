@@ -20,7 +20,7 @@
  *
  * Match found in catalog → overwrite bpm/key + set bpmSource/keySource to
  *   "djay_pro_ax", preserve everything else (year, danceability, popularity,
- *   genres, spotifyId, image, …)
+ *   genres, deezerId, image, …)
  * No match            → add new minimal entry with source = "djay_pro_ax".
  * Dedup across rows by normalised (artist, title) — last one wins.
  * --commit            → writes a timestamped backup of knownTracks.json
@@ -316,7 +316,7 @@ async function main() {
   }
 
   // Build the new entries first, with djay's ground-truth fields, then
-  // enrich them via Spotify / ReccoBeats / getsongbpm / songstats before
+  // enrich them via Deezer / ReccoBeats / getsongbpm / songstats before
   // pushing into the catalog. We persist after each enrichment so the
   // catalog ends up with partial progress if the user aborts mid-run.
   //
@@ -330,7 +330,7 @@ async function main() {
   const artistGenresCache = buildArtistGenresCache(catalog);
   console.log(`   cache artistes pré-chargé : ${artistGenresCache.size} artistes`);
   const enrichStats = {
-    spotify: 0,
+    deezer: 0,
     popularity: 0,
     danceability: 0,
     genres: 0,
@@ -355,7 +355,7 @@ async function main() {
     } catch (e) {
       console.error(`   ⚠️  enrich erreur ${a.artist} — ${a.title} : ${e.message}`);
     }
-    if (base.spotifyId) enrichStats.spotify++;
+    if (base.deezerId) enrichStats.deezer++;
     if (base.popularity != null) enrichStats.popularity++;
     if (base.danceability != null) enrichStats.danceability++;
     if (base.genres?.length) enrichStats.genres++;
@@ -369,7 +369,7 @@ async function main() {
       fs.writeFileSync(KNOWN_FILE, JSON.stringify(catalog, null, 2));
       console.log(
         `   [${String(i + 1).padStart(3)}/${adds.length}] · ` +
-          `spotify=${enrichStats.spotify} · pop=${enrichStats.popularity} · ` +
+          `deezer=${enrichStats.deezer} · pop=${enrichStats.popularity} · ` +
           `dance=${enrichStats.danceability} · ` +
           `genres=${enrichStats.genres} (cache=${enrichStats.cacheHit} · songstats=${enrichStats.songstats})`
       );
@@ -384,7 +384,7 @@ async function main() {
     `\n✓ ${KNOWN_FILE} : ${updates.length} pistes corrigées, ${adds.length} ajoutées, ${catalog.length} au total`
   );
   console.log(
-    `   Enrichissement : spotifyId=${enrichStats.spotify}/${adds.length} · ` +
+    `   Enrichissement : deezerId=${enrichStats.deezer}/${adds.length} · ` +
       `pop=${enrichStats.popularity}/${adds.length} · ` +
       `dance=${enrichStats.danceability}/${adds.length} · ` +
       `genres=${enrichStats.genres}/${adds.length}`
